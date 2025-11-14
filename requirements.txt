@@ -1,0 +1,14 @@
+# Core dependencies
+pdfplumber>=0.9.0
+pandas>=1.5.0
+openpyxl>=3.0.0
+
+# Optional dependencies for development
+pytest>=7.0.0
+black>=22.0.0
+flake8>=4.0.0
+mypy>=0.950
+
+# Documentation
+sphinx>=4.0.0
+sphinx-rtd-theme>=1.0.0

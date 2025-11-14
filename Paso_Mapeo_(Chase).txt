@@ -1,0 +1,372 @@
+Option Explicit
+
+' Colección global para almacenar los datos etiquetados de todas las hojas.
+' Es pública para que pueda ser accedida por todas las subrutinas.
+Public EtiquetadoGlobal As Collection 
+
+' Constante para definir el número máximo de filas a buscar encabezados.
+' Ajustado para buscar en un rango más amplio.
+Private Const MAX_HEADER_SEARCH_ROWS As Long = 30 ' Aumentado para mayor flexibilidad 
+
+' --------------------------------------------------------------------------------------------------
+' FASE 1: MAPEO
+'   Esta fase se encarga de analizar cada hoja de trabajo (excepto "Sheet1")
+'   para determinar su rango de datos y el tipo de contenido que predomina.
+'   Optimiza el rendimiento al desactivar la actualización de pantalla.
+'   Genera un resumen detallado del mapeo.
+' --------------------------------------------------------------------------------------------------
+Sub Fase1_Mapeo_Personalizado()
+    Dim ws As Worksheet
+    Dim resumen As String
+    Dim ultimaFila As Long, ultimaCol As Long
+    Dim i As Long
+
+    ' Desactivar la actualización de pantalla para mejorar el rendimiento durante el mapeo.
+    Application.ScreenUpdating = False 
+    ' Inicializar la cadena de resumen.
+    resumen = "📊 MAPEO DE HOJAS (de derecha a izquierda):" & vbCrLf & vbCrLf 
+
+    ' Recorrer todas las hojas de trabajo en el libro, desde la última hasta la primera.
+    For i = ThisWorkbook.Worksheets.Count To 1 Step -1 
+        Set ws = ThisWorkbook.Worksheets(i)
+
+        ' Excluir la hoja de destino ("Sheet1") del proceso de mapeo.
+        If ws.Name <> "Sheet1" Then 
+            resumen = resumen & "[" & ws.Name & "]" & vbCrLf
+
+            ' Determinar la última fila y columna con datos en la hoja activa.
+            ' Usamos .Cells.SpecialCells(xlLastCell).Row para la última fila de contenido real,
+            ' lo que es más robusto si hay celdas vacías o contenido disperso.
+            ultimaFila = ws.Cells.SpecialCells(xlLastCell).Row 
+            ultimaCol = ws.Cells(1, ws.Columns.Count).End(xlToLeft).Column
+            
+            ' Si la primera fila no tiene datos, buscar la última columna en toda la hoja.
+            If ultimaCol = 1 And Trim(ws.Cells(1, 1).Value) = "" Then 
+                On Error Resume Next ' En caso de que no haya datos en la hoja
+                ultimaCol = ws.Cells.SpecialCells(xlLastCell).Column
+                On Error GoTo 0
+            End If
+           
+            resumen = resumen & "- Última fila con datos: " & ultimaFila & vbCrLf 
+            resumen = resumen & "- Última columna con datos: " & ultimaCol & vbCrLf & vbCrLf
+        End If
+    Next i
+
+    ' Reactivar la actualización de pantalla.
+    Application.ScreenUpdating = True 
+
+    ' Mostrar el resumen del mapeo y preguntar al usuario si desea continuar a la siguiente fase.
+    If MsgBox(resumen & vbCrLf & "¿Deseas continuar con la FASE 2: Etiquetado?", vbYesNo + vbQuestion, "Resumen de Mapeo") = vbYes Then 
+        Call Fase2_Etiquetado_Personalizado ' Llamar a la Fase 2 si el usuario confirma. 
+    Else
+        MsgBox "Fase 1 completada. Detuviste el proceso después del mapeo.", vbInformation
+    End If
+End Sub
+
+' --------------------------------------------------------------------------------------------------
+' Función auxiliar para detectar y clasificar los encabezados de un bloque de datos.
+' Devuelve el tipo de bloque y las columnas relevantes.
+' Esta función es crucial para la flexibilidad y debe identificar el patrón deseado.
+' --------------------------------------------------------------------------------------------------
+Private Function DetectarEncabezados(ByVal ws As Worksheet, ByVal startRow As Long, ByVal ultimaFila As Long, _
+                                     ByRef out_TipoBloque As String, ByRef out_ColInfo As Object) As Boolean 
+    
+    Set out_ColInfo = CreateObject("Scripting.Dictionary")
+    out_TipoBloque = ""
+    DetectarEncabezados = False ' Por defecto, no se detectan encabezados
+
+    Dim r As Long, k As Long 
+    Dim colFecha As Long, colDescripcion As Long, colCantidad As Long
+    ' Las variables colCredits, colDebits, etc., se eliminan o no se usan si no son relevantes
+    ' para el patrón principal "Fecha", "Descripción", "Cantidad".
+
+    For r = startRow To Application.Min(startRow + MAX_HEADER_SEARCH_ROWS, ultimaFila)
+        ' Resetear las columnas para cada fila de búsqueda de encabezados
+        colFecha = 0: colDescripcion = 0: colCantidad = 0
+
+        ' Buscar en las columnas para encontrar los encabezados.
+        For k = 1 To ws.Cells(r, ws.Columns.Count).End(xlToLeft).Column
+            Select Case LCase(Trim(ws.Cells(r, k).Text))
+                Case "date", "fecha" 
+                    colFecha = k
+                Case "description", "descripción" 
+                    colDescripcion = k
+                Case "cantidad", "amount"  ' Se agrega "amount" como sinónimo de "cantidad"
+                    colCantidad = k
+            End Select
+        Next k 
+
+        ' Lógica de detección: Fecha, Descripción, Cantidad (el patrón principal deseado)
+        If colFecha > 0 And colDescripcion > 0 And colCantidad > 0 Then
+            out_TipoBloque = "MOVIMIENTO_PERSONALIZADO"
+            out_ColInfo("Fecha") = colFecha
+            out_ColInfo("Descripcion") = colDescripcion
+            out_ColInfo("Cantidad") = colCantidad
+            out_ColInfo("HeaderRow") = r ' Guardar la fila donde se encontraron los encabezados
+            DetectarEncabezados = True
+            Exit Function ' Se encontró el patrón, salir de la función
+        End If
+        ' Si se necesitaran otros patrones (como los de "Credits/Debits" del archivo original),
+        ' se añadirían aquí con sus propias condiciones.
+        ' Por ahora, nos centramos en el patrón de la imagen.
+    Next r
+
+End Function
+
+' --------------------------------------------------------------------------------------------------
+' FASE 2: ETIQUETADO
+'   Esta fase itera a través de cada hoja para identificar y clasificar los diferentes bloques de datos.
+'   Crea objetos de tipo Scripting.Dictionary para cada fila relevante.
+' --------------------------------------------------------------------------------------------------
+Sub Fase2_Etiquetado_Personalizado()
+    Dim ws As Worksheet
+    Dim currentDataRow As Long, ultimaFila As Long
+    Dim tipoBloqueEncontrado As String
+    Dim colInfo As Object ' Diccionario para almacenar las columnas de los encabezados encontrados
+    Dim i As Long ' Variable para el bucle de hojas.
+
+    ' Inicializar la colección global para almacenar los datos etiquetados.
+    Set EtiquetadoGlobal = New Collection 
+    ' Desactivar la actualización de pantalla para mejorar el rendimiento.
+    Application.ScreenUpdating = False 
+
+    ' Recorrer todas las hojas de trabajo, desde la última hasta la primera.
+    For i = ThisWorkbook.Worksheets.Count To 1 Step -1 ' Aseguramos el orden de derecha a izquierda
+        Set ws = ThisWorkbook.Worksheets(i)
+    
+        ' Excluir la hoja de destino "Sheet1".
+        If ws.Name <> "Sheet1" Then 
+            ultimaFila = ws.Cells.SpecialCells(xlLastCell).Row ' Última fila con datos
+            currentDataRow = 1 ' Empezar desde la primera fila de la hoja. 
+            
+            ' Bucle principal para iterar por toda la hoja buscando bloques de datos
+            Do While currentDataRow <= ultimaFila
+                ' Intentar detectar encabezados a partir de currentDataRow
+                If DetectarEncabezados(ws, currentDataRow, ultimaFila, tipoBloqueEncontrado, colInfo) Then 
+                    ' Se encontró un bloque de datos, procesarlo
+                    Dim headerRow As Long 
+                    headerRow = colInfo("HeaderRow")
+                    
+                    Dim dataRow As Long 
+                    dataRow = headerRow + 1 ' Los datos comienzan una fila después de los encabezados.
+                    
+                    ' Procesar las filas de datos para el bloque detectado
+                    Do While dataRow <= ultimaFila
+                        Dim filaObjeto As Object
+                        Set filaObjeto = CreateObject("Scripting.Dictionary")
+                        
+                        filaObjeto("Hoja") = ws.Name 
+                        filaObjeto("Fila") = dataRow
+                        filaObjeto("Tipo") = tipoBloqueEncontrado
+
+                        Select Case tipoBloqueEncontrado
+                            Case "MOVIMIENTO_PERSONALIZADO"
+                                ' Validar si la fila contiene datos de MOVIMIENTO_PERSONALIZADO
+                                Dim cellFecha As Range
+                                Dim cellCantidad As Range
+                                Set cellFecha = ws.Cells(dataRow, colInfo("Fecha"))
+                                Set cellCantidad = ws.Cells(dataRow, colInfo("Cantidad"))
+
+                                ' Lógica de continuación: Una fila se considera parte del registro
+                                ' si tiene una fecha válida, O si la columna de descripción tiene texto
+                                ' y la fila anterior tuvo una fecha válida (para descripciones multilínea).
+                                ' Priorizamos la detección de una nueva fecha para empezar un nuevo registro.
+                                If IsDate(cellFecha.Value) And Trim(cellFecha.Text) <> "" And IsNumeric(cellCantidad.Value) Then
+                                    ' Nuevo registro principal (fecha y cantidad presentes)
+                                    Dim datosMovimiento(1 To 3) As Variant ' Fecha, Descripción Concatenada, Cantidad
+                                    
+                                    datosMovimiento(1) = Format(cellFecha.Value, "mm/dd/yyyy") 
+                                    
+                                    ' Concatenar descripción entre Fecha y Cantidad
+                                    Dim descConcatenada As String
+                                    descConcatenada = ""
+                                    Dim colIterate As Long
+                                    ' Iterar desde la columna después de la Fecha hasta la columna antes de la Cantidad
+                                    For colIterate = colInfo("Fecha") + 1 To colInfo("Cantidad") - 1
+                                        If Trim(ws.Cells(dataRow, colIterate).Text) <> "" Then
+                                            descConcatenada = descConcatenada & Trim(ws.Cells(dataRow, colIterate).Text) & " "
+                                        End If
+                                    Next colIterate 
+                                    datosMovimiento(2) = Trim(descConcatenada) 
+                                    
+                                    datosMovimiento(3) = cellCantidad.Value 
+                                    
+                                    filaObjeto("Datos") = datosMovimiento 
+                                    EtiquetadoGlobal.Add filaObjeto
+                                ElseIf Trim(ws.Cells(dataRow, colInfo("Descripcion")).Text) <> "" And dataRow > headerRow + 1 Then
+                                    ' Es una línea de continuación de la descripción si la columna de descripción tiene texto
+                                    ' y no es la primera fila de datos de un bloque.
+                                    ' Para esto, la última entrada en EtiquetadoGlobal debe ser el registro al que pertenece.
+                                    If EtiquetadoGlobal.Count > 0 Then
+                                        Dim lastFilaObj As Object
+                                        Set lastFilaObj = EtiquetadoGlobal(EtiquetadoGlobal.Count)
+                                        
+                                        ' Agregar a la descripción existente del registro anterior.
+                                        Dim currentDesc As String
+                                        currentDesc = lastFilaObj("Datos")(2) ' Descripción actual
+                                        
+                                        Dim continuationDesc As String
+                                        continuationDesc = ""
+                                        For colIterate = colInfo("Fecha") + 1 To colInfo("Cantidad") - 1
+                                            If Trim(ws.Cells(dataRow, colIterate).Text) <> "" Then
+                                                continuationDesc = continuationDesc & Trim(ws.Cells(dataRow, colIterate).Text) & " "
+                                            End If
+                                        Next colIterate
+                                        
+                                        lastFilaObj("Datos")(2) = Trim(currentDesc & " " & continuationDesc)
+                                        ' No se añade una nueva fila, solo se actualiza la última.
+                                    End If
+                                Else
+                                    ' Si no es un nuevo registro principal ni una continuación de descripción,
+                                    ' asumimos que hemos llegado al final de este bloque de datos válido.
+                                    Exit Do 
+                                End If
+                        End Select ' End Select para tipoBloqueEncontrado 
+
+                        dataRow = dataRow + 1
+                    Loop
+                    currentDataRow = dataRow ' Mover el puntero principal al final del bloque procesado. 
+                Else
+                    ' Si no se detectaron encabezados en el rango de búsqueda (MAX_HEADER_SEARCH_ROWS),
+                    ' avanzar a la siguiente fila para buscar otro posible bloque de datos.
+                    currentDataRow = currentDataRow + 1 
+                End If
+            Loop
+        End If
+    Next i 
+
+    ' Reactivar la actualización de pantalla.
+    Application.ScreenUpdating = True 
+    ' Informar al usuario sobre la finalización de la fase 2.
+    MsgBox "✅ Fase 2 completada: " & EtiquetadoGlobal.Count & " filas etiquetadas.", vbInformation
+    ' Llamar a la Fase 3.
+    Call Fase3_Compilar_Personalizado
+End Sub
+
+' --------------------------------------------------------------------------------------------------
+' FASE 3: COMPILACIÓN
+'   Esta fase toma los datos etiquetados de la colección global y los compila en "Sheet1".
+'   La estructura de las columnas de salida se ajusta a los requerimientos:
+'   Fecha, Descripción Concatenada, Cantidad, Hoja_Origen, Fecha_Proceso.
+' --------------------------------------------------------------------------------------------------
+Sub Fase3_Compilar_Personalizado() 
+    Dim wsDestino As Worksheet
+    Dim i As Long
+    Dim objFila As Object
+    Dim salida() As Variant ' Array para cargar todos los datos antes de escribirlos. 
+    Dim filaSalida As Long
+
+    ' Verificar si hay datos para compilar.
+    If EtiquetadoGlobal Is Nothing Or EtiquetadoGlobal.Count = 0 Then 
+        MsgBox "⚠️ No se encontró información para compilar. Ejecuta la Fase 2 primero.", vbCritical
+        Exit Sub
+    End If
+
+    ' Configurar la hoja de destino ("Sheet1").
+    Set wsDestino = ThisWorkbook.Sheets("Sheet1") 
+    wsDestino.Cells.ClearContents ' Limpiar contenido existente. 
+    ' Establecer los encabezados de las columnas de salida.
+    wsDestino.Range("A1:E1").Value = Array("Fecha", "Descripción Concatenada", "Cantidad", "Hoja_Origen", "Fecha_Proceso")
+    ' Se ajustó de F1 a E1 y 6 columnas a 5 para el patrón "Cantidad" en lugar de "Credits/Debits".
+
+    ' Redimensionar el array de salida para contener todos los datos.
+    ReDim salida(1 To EtiquetadoGlobal.Count, 1 To 5) ' Ajustado a 5 columnas
+    filaSalida = 0 ' Contador para las filas del array de salida. 
+    
+    ' Iterar a través de cada objeto de fila en la colección global.
+    For i = 1 To EtiquetadoGlobal.Count 
+        Set objFila = EtiquetadoGlobal(i)
+
+        filaSalida = filaSalida + 1
+        ' Mapear los datos extraídos a las columnas de salida según el tipo de dato.
+        Select Case objFila("Tipo") 
+            Case "MOVIMIENTO_PERSONALIZADO"
+                salida(filaSalida, 1) = objFila("Datos")(1) ' Fecha (MM/DD/YYYY)
+                salida(filaSalida, 2) = objFila("Datos")(2) ' Descripción Concatenada (Texto)
+                salida(filaSalida, 3) = objFila("Datos")(3) ' Cantidad (Número)
+                ' No hay necesidad de Credits/Debits aquí si el patrón es solo Cantidad.
+            Case Else
+                ' Si hay un tipo de dato no reconocido, se ignora esa fila
+                filaSalida = filaSalida - 1 ' No se agregó esta fila a la salida, se resta del contador
+        End Select 
+
+        ' Datos comunes a todos los tipos, solo si la fila fue realmente agregada
+        If filaSalida > 0 And Not IsEmpty(salida(filaSalida, 1)) Then
+            salida(filaSalida, 4) = objFila("Hoja")      ' Hoja de origen
+            salida(filaSalida, 5) = Now                 ' Fecha de proceso
+        End If
+    Next i 
+
+    ' Si hay datos para escribir, redimensionar el array final y pegarlos.
+    If filaSalida > 0 Then 
+        ReDim Preserve salida(1 To filaSalida, 1 To 5) ' Ajustado a 5 columnas
+        wsDestino.Range("A2").Resize(UBound(salida, 1), 5).Value = salida ' Ajustado a 5 columnas
+    End If
+
+    ' Ajustar automáticamente el ancho de las columnas para una mejor visualización.
+    wsDestino.Columns("A:E").AutoFit ' Ajustado de F a E 
+
+    ' Informar al usuario sobre la finalización de la fase 3.
+    MsgBox "✅ Fase 3 completada. Datos compilados en Sheet1.", vbInformation
+    ' Llamar a la Fase 4 para la validación.
+    Call Fase4_Validar_Personalizado 
+End Sub
+
+' --------------------------------------------------------------------------------------------------
+' FASE 4: VALIDACIÓN
+'   Realiza validaciones básicas en los datos compilados en "Sheet1".
+'   Verifica celdas vacías en "Fecha", "Descripción Concatenada" y "Cantidad".
+'   Identifica posibles entradas duplicadas.
+'   Genera un resumen de la validación.
+' --------------------------------------------------------------------------------------------------
+Sub Fase4_Validar_Personalizado() 
+    Dim ws As Worksheet
+    Dim ultimaFila As Long
+    Dim resumen As String
+    Dim i As Long
+    Dim vaciosFecha As Long, vaciosDescripcion As Long, vaciosCantidad As Long ' Se añadió vaciosCantidad
+    Dim duplicados As Long
+    Dim dictUnicos As Object ' Objeto Dictionary para rastrear entradas únicas. 
+    Dim clave As String ' Clave para el diccionario, compuesta por Fecha, Descripción y Cantidad. 
+    
+    ' Configurar la hoja de validación (Sheet1).
+    Set ws = ThisWorkbook.Sheets("Sheet1") 
+    Set dictUnicos = CreateObject("Scripting.Dictionary") ' Inicializar el diccionario. 
+    ultimaFila = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row ' Obtener la última fila con datos en la columna A. 
+
+    ' Recorrer los datos compilados, comenzando desde la fila 2 para omitir los encabezados.
+    For i = 2 To ultimaFila 
+        ' Contar filas con fechas, descripciones o cantidades vacías.
+        If Trim(ws.Cells(i, 1).Text) = "" Then vaciosFecha = vaciosFecha + 1 
+        If Trim(ws.Cells(i, 2).Text) = "" Then vaciosDescripcion = vaciosDescripcion + 1 
+        If Not IsNumeric(ws.Cells(i, 3).Value) Or Trim(ws.Cells(i, 3).Text) = "" Then vaciosCantidad = vaciosCantidad + 1 ' Validación para Cantidad
+
+        ' Crear una clave única combinando Fecha, Descripción Concatenada y Cantidad para detectar duplicados.
+        clave = Trim(ws.Cells(i, 1).Text) & "|" & Trim(ws.Cells(i, 2).Text) & "|" & Trim(ws.Cells(i, 3).Text) ' Ajustada para 3 columnas 
+
+        ' Verificar si la clave ya existe en el diccionario.
+        If dictUnicos.exists(clave) Then 
+            duplicados = duplicados + 1 ' Si existe, es un duplicado. 
+        Else
+            dictUnicos.Add clave, True ' Si no existe, añadirla al diccionario. 
+        End If
+    Next i
+
+    ' Preparar el informe de resumen de la validación.
+    resumen = "✅ Validación completada." & vbCrLf & vbCrLf 
+    resumen = resumen & "- Filas sin fecha válida: " & vaciosFecha & vbCrLf
+    resumen = resumen & "- Filas sin descripción: " & vaciosDescripcion & vbCrLf
+    resumen = resumen & "- Filas sin cantidad válida: " & vaciosCantidad & vbCrLf ' Se añadió al resumen
+    resumen = resumen & "- Posibles duplicados: " & duplicados & vbCrLf
+
+    ' Mostrar el resumen de la validación al usuario.
+    MsgBox resumen, vbInformation 
+End Sub
+
+' --------------------------------------------------------------------------------------------------
+' Macro Principal: Inicia el proceso completo.
+' Se puede ejecutar directamente para iniciar todas las fases en secuencia.
+' --------------------------------------------------------------------------------------------------
+Sub Iniciar_Compilacion_Personalizada() 
+    Call Fase1_Mapeo_Personalizado
+End Sub

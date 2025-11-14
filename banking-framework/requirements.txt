@@ -1,0 +1,13 @@
+# Dependencias del Framework de Procesamiento Bancario
+
+# Procesamiento de PDFs
+pdfplumber==0.10.3
+
+# Manipulación de datos
+pandas==2.1.4
+
+# Exportación a Excel
+openpyxl==3.1.2
+
+# Para desarrollo y pruebas (opcional)
+pytest==7.4.3

@@ -1,0 +1,42 @@
+{
+  "bank_name": "Bank of America",
+  "bank_code": "BOFA",
+  "detection_indicators": [
+    "Bank of America",
+    "bankofamerica.com"
+  ],
+  "sections": {
+    "deposits": "Deposits and other credits",
+    "withdrawals": "Withdrawals and other debits",
+    "checks": "Checks",
+    "fees": "Service fees"
+  },
+  "parsing_rules": {
+    "check_format": "tabular_two_column",
+    "date_format": "MM/DD/YY",
+    "balance_section": "Account summary",
+    "balance_marker": "Beginning balance on",
+    "amount_pattern": "[\\d,]+\\.\\d{2}",
+    "check_number_pattern": "\\d{4}\\*?"
+  },
+  "output_format": {
+    "columns": [
+      "Date",
+      "Check",
+      "Description",
+      "Account",
+      "Deposits",
+      "Debits",
+      "Balance"
+    ],
+    "date_format": "mm/dd/yyyy",
+    "number_format": "0.00",
+    "highlight_color": "FFFF32",
+    "monthly_total_color": "FFD3D3D3"
+  },
+  "validation_rules": {
+    "balance_comment": "Verifica el balance real con el statement",
+    "data_validation_title": "Verificar el balance",
+    "data_validation_message": "Por favor verifica el balance real con el statement"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "bank_name": "Chase Bank",
+  "bank_code": "CHASE",
+  "detection_indicators": [
+    "Chase Bank",
+    "chase.com",
+    "JPMorgan Chase",
+    "DUPLICATE STATEMENT"
+  ],
+  "sections": {
+    "deposits": "DEPOSITS AND ADDITIONS",
+    "atm_withdrawals": "ATM & DEBIT CARD WITHDRAWALS",
+    "electronic_withdrawals": "ELECTRONIC WITHDRAWALS",
+    "checks": "Checks"
+  },
+  "parsing_rules": {
+    "date_format": "MM/DD",
+    "amount_pattern": "[\\d,]+\\.\\d{2}",
+    "zelle_pattern": "Zelle Payment",
+    "balance_section": "CONSOLIDATED BALANCE SUMMARY",
+    "balance_marker": "Ending Balance"
+  },
+  "output_format": {
+    "columns": [
+      "Date",
+      "Check",
+      "Description",
+      "Account",
+      "Deposits",
+      "Debits",
+      "Balance"
+    ],
+    "date_format": "mm/dd/yy",
+    "number_format": "0.00",
+    "highlight_color": "FFFF32",
+    "monthly_total_color": "FFD3D3D3"
+  },
+  "validation_rules": {
+    "balance_comment": "Verifica el balance real con el statement",
+    "data_validation_title": "Verificar el balance",
+    "data_validation_message": "Por favor verifica el balance real con el statement"
+  }
+}

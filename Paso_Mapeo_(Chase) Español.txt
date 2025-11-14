@@ -1,0 +1,475 @@
+Option Explicit
+
+' =========================
+'   VARIABLES GLOBALES
+' =========================
+Public EtiquetadoGlobal As Collection
+
+' =========================================================================================
+' FASE 1: MAPEO (informativo)
+' =========================================================================================
+Sub Fase1_Mapeo_Personalizado()
+    Dim ws As Worksheet, resumen As String
+    Dim ultimaFila As Long, ultimaCol As Long
+    Application.ScreenUpdating = False
+
+    resumen = "MAPEO DE HOJAS:" & vbCrLf & vbCrLf
+    For Each ws In ActiveWorkbook.Worksheets
+        If LCase(ws.Name) <> "sheet1" And LCase(ws.Name) <> "resumen_compilado" Then
+            ultimaFila = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
+            ultimaCol = ws.Cells(1, ws.Columns.Count).End(xlToLeft).Column
+            resumen = resumen & "[" & ws.Name & "]  Ult.Fila=" & ultimaFila & "  Ult.Col=" & ultimaCol & vbCrLf
+        End If
+    Next ws
+    Application.ScreenUpdating = True
+
+    If MsgBox(resumen & vbCrLf & "¿Continuar con FASE 2 (Etiquetado)?", vbQuestion + vbYesNo) = vbYes Then
+        Fase2_Etiquetado_Personalizado
+    Else
+        MsgBox "Fase 1 finalizada.", vbInformation
+    End If
+End Sub
+
+' =========================================================================================
+' FASE 2: ETIQUETADO (ES)
+' - Detecta header FECHA/DESCRIPCIÓN/CANTIDAD en una fila (orden relativo).
+' - Fallback: si detecta el título "RETIROS ELECTRÓNICOS" (o "electronic withdrawal"),
+'   busca el header en las 6 filas siguientes y procesa como DEBITO hasta "Total de retiros electrónicos".
+' - CLASIFICACIÓN:
+'     * CREDITO: bloque entre "depósitos y adiciones" y su "total ..." (o hasta siguiente sección si no hay total).
+'     * DEBITO: todo lo demás (incluye retiros electrónicos).
+' - Pinta cada sección en amarillo.
+' =========================================================================================
+Sub Fase2_Etiquetado_Personalizado()
+    Dim ws As Worksheet
+    Dim ultimaFila As Long, r As Long
+    Dim colF As Long, colD As Long, colC As Long
+    Dim headerRow As Long, endRow As Long
+    Dim tipoSeccion As String
+    Dim f As Long, desc As String, dt As Variant, amt As Variant
+    Dim filaObj As Object
+    Dim errores As String
+    Dim rngPintar As Range, lastColHeader As Long
+
+    Set EtiquetadoGlobal = New Collection
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+
+    For Each ws In ActiveWorkbook.Worksheets
+        If LCase(ws.Name) <> "sheet1" And LCase(ws.Name) <> "resumen_compilado" Then
+            ultimaFila = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
+            r = 1
+            Do While r <= MinL(ultimaFila, 10000)
+
+                ' -------- A) Caso normal: header en esta misma fila --------
+                If DetectarHeaderEnFila(ws, r, colF, colD, colC) Then
+                    headerRow = r
+
+                    ' Fin de sección (primera fila con "total" hacia abajo)
+                    endRow = headerRow + 1
+                    Do While endRow <= ultimaFila And Not FilaContieneTotal(ws, endRow)
+                        endRow = endRow + 1
+                    Loop
+                    If endRow > ultimaFila Then endRow = ultimaFila
+
+                    ' Clasificación por bloque Depósitos (con fallback). Lo demás es DEBITO.
+                    If EstaDentroDeBloqueDepositos(ws, headerRow) Then
+                        tipoSeccion = "CREDITO"
+                    Else
+                        tipoSeccion = "DEBITO"
+                    End If
+
+                    GoTo ProcesarBloque
+                End If
+
+                ' -------- B) Fallback: título de RETIROS ELECTRÓNICOS y header debajo --------
+                If EsTituloRetirosElectronicos(ws, r) Then
+                    If BuscarHeaderAbajo(ws, r + 1, 6, colF, colD, colC, headerRow) Then
+                        ' Buscar fin específico "Total de retiros electrónicos" (o cualquier "total" como backup)
+                        endRow = headerRow + 1
+                        Do While endRow <= ultimaFila
+                            If FilaContieneTokens(ws, endRow, Array(Array("total", "retiro", "electron"))) Then Exit Do
+                            If FilaContieneTotal(ws, endRow) Then Exit Do
+                            endRow = endRow + 1
+                        Loop
+                        If endRow > ultimaFila Then endRow = ultimaFila
+
+                        tipoSeccion = "DEBITO"
+                        GoTo ProcesarBloque
+                    End If
+                End If
+
+                ' -------- C) Nada encontrado en esta fila -> avanzar --------
+                r = r + 1
+                GoTo SiguienteIter
+
+ProcesarBloque:
+                ' Pintar el bloque y extraer filas
+                lastColHeader = ws.Cells(headerRow, ws.Columns.Count).End(xlToLeft).Column
+                If lastColHeader = 0 Then lastColHeader = 1
+                Set rngPintar = ws.Range(ws.Cells(headerRow, 1), ws.Cells(endRow, lastColHeader))
+                rngPintar.Interior.Color = RGB(255, 255, 153)
+
+                For f = headerRow + 1 To endRow - 1
+                    dt = FechaParse(ws.Cells(f, colF).Text)
+                    If IsDate(dt) Then
+                        desc = DescripcionConcatenada(ws, f, colD, colC)
+                        amt = ParseImporte(ws.Cells(f, colC).Text, errores)
+
+                        Set filaObj = CreateObject("Scripting.Dictionary")
+                        filaObj("Hoja") = ws.Name
+                        filaObj("Fila") = f
+                        filaObj("TipoSeccion") = tipoSeccion
+                        filaObj("Fecha") = Format(CDate(dt), "mm/dd/yyyy")
+                        filaObj("Descripcion") = desc
+
+                        If IsNumeric(amt) Then
+                            If tipoSeccion = "CREDITO" Then
+                                filaObj("Credito") = CDbl(amt): filaObj("Debito") = 0
+                            Else
+                                filaObj("Credito") = 0: filaObj("Debito") = CDbl(amt)
+                            End If
+                        Else
+                            filaObj("Credito") = 0: filaObj("Debito") = 0
+                            filaObj("Errores") = IIf(errores = "", "Monto no numérico", errores)
+                        End If
+                        If Not filaObj.exists("Errores") Then filaObj("Errores") = ""
+
+                        EtiquetadoGlobal.Add filaObj
+                    End If
+                Next f
+
+                r = endRow + 1
+
+SiguienteIter:
+            Loop
+        End If
+    Next ws
+
+    Application.Calculation = xlCalculationAutomatic
+    Application.ScreenUpdating = True
+
+    MsgBox "Fase 2 completada: " & EtiquetadoGlobal.Count & " filas etiquetadas.", vbInformation
+    Fase3_Compilar_Personalizado
+End Sub
+
+' =========================================================================================
+' FASE 3: COMPILACIÓN – Resumen_Compilado con Abonos (Créditos) y Cargos (Débitos)
+' =========================================================================================
+Sub Fase3_Compilar_Personalizado()
+    Dim wsDestino As Worksheet
+    Dim i As Long, n As Long
+    Dim salida() As Variant
+    Dim obj As Object
+
+    If EtiquetadoGlobal Is Nothing Or EtiquetadoGlobal.Count = 0 Then
+        MsgBox "No hay información para compilar. Ejecuta la Fase 2.", vbCritical
+        Exit Sub
+    End If
+
+    On Error Resume Next
+    Set wsDestino = Sheets("Resumen_Compilado")
+    On Error GoTo 0
+    If wsDestino Is Nothing Then
+        Set wsDestino = Sheets.Add(After:=Sheets(Sheets.Count))
+        wsDestino.Name = "Resumen_Compilado"
+    Else
+        wsDestino.Cells.ClearContents
+    End If
+
+    wsDestino.Range("A1:G1").Value = Array("Fecha", "Descripción", "Abonos", "Cargos", "Hoja_Origen", "Fecha_Proceso", "Errores")
+
+    ReDim salida(1 To EtiquetadoGlobal.Count, 1 To 7)
+    n = 0
+    For i = 1 To EtiquetadoGlobal.Count
+        Set obj = EtiquetadoGlobal(i)
+        n = n + 1
+        salida(n, 1) = obj("Fecha")
+        salida(n, 2) = obj("Descripcion")
+        salida(n, 3) = IIf(IsNumeric(obj("Credito")), CDbl(obj("Credito")), 0)
+        salida(n, 4) = IIf(IsNumeric(obj("Debito")), CDbl(obj("Debito")), 0)
+        salida(n, 5) = obj("Hoja")
+        salida(n, 6) = Now
+        salida(n, 7) = obj("Errores")
+    Next i
+
+    wsDestino.Range("A2").Resize(n, 7).Value = salida
+    wsDestino.Columns("A:G").AutoFit
+    wsDestino.Range("C2:D" & n + 1).NumberFormat = "0.00"
+
+    MsgBox "Fase 3 completada. Datos compilados en 'Resumen_Compilado'.", vbInformation
+    Fase4_Validar_Personalizado
+End Sub
+
+' =========================================================================================
+' FASE 4: VALIDACIÓN
+' =========================================================================================
+Sub Fase4_Validar_Personalizado()
+    Dim ws As Worksheet, ultima As Long, i As Long
+    Dim vacFecha As Long, vacDesc As Long, dup As Long, key As String
+    Dim d As Object: Set d = CreateObject("Scripting.Dictionary")
+
+    On Error Resume Next
+    Set ws = Sheets("Resumen_Compilado")
+    On Error GoTo 0
+    If ws Is Nothing Then Exit Sub
+
+    ultima = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
+    For i = 2 To ultima
+        If Trim(ws.Cells(i, 1).Text) = "" Then vacFecha = vacFecha + 1
+        If Trim(ws.Cells(i, 2).Text) = "" Then vacDesc = vacDesc + 1
+        key = ws.Cells(i, 1).Text & "|" & ws.Cells(i, 2).Text & "|" & ws.Cells(i, 3).Text & "|" & ws.Cells(i, 4).Text
+        If d.exists(key) Then dup = dup + 1 Else d.Add key, True
+    Next i
+
+    MsgBox "Validación:" & vbCrLf & _
+           "- Filas sin fecha: " & vacFecha & vbCrLf & _
+           "- Filas sin descripción: " & vacDesc & vbCrLf & _
+           "- Posibles duplicados: " & dup, vbInformation
+End Sub
+
+' =========================
+'   FUNCIONES AUXILIARES
+' =========================
+
+' Detecta encabezado FECHA – DESCRIPCION – CANTIDAD (misma fila, orden relativo; no contiguos)
+Private Function DetectarHeaderEnFila(ws As Worksheet, ByVal fila As Long, _
+                                      ByRef colFecha As Long, ByRef colDesc As Long, ByRef colCant As Long) As Boolean
+    Dim lastCol As Long, c As Long, t As String
+    colFecha = 0: colDesc = 0: colCant = 0
+    lastCol = ws.Cells(fila, ws.Columns.Count).End(xlToLeft).Column
+    If lastCol = 0 Then Exit Function
+
+    For c = 1 To lastCol
+        t = NormalizarTexto(ws.Cells(fila, c).Text)
+        If colFecha = 0 And InStr(t, "fecha") > 0 Then
+            colFecha = c
+        ElseIf colFecha > 0 And colDesc = 0 And (InStr(t, "descripcion") > 0 Or InStr(t, "descrip") > 0) Then
+            colDesc = c
+        ElseIf colDesc > 0 And colCant = 0 And _
+               (InStr(t, "cantidad") > 0 Or InStr(t, "monto") > 0 Or InStr(t, "importe") > 0 Or InStr(t, "amount") > 0) Then
+            colCant = c
+            Exit For
+        End If
+    Next c
+
+    DetectarHeaderEnFila = (colFecha > 0 And colDesc > 0 And colCant > 0 And colFecha < colDesc And colDesc < colCant)
+End Function
+
+' Fallback: detecta header dentro de N filas hacia abajo desde un título
+Private Function BuscarHeaderAbajo(ws As Worksheet, ByVal desde As Long, ByVal maxOffset As Long, _
+                                   ByRef colFecha As Long, ByRef colDesc As Long, ByRef colCant As Long, _
+                                   ByRef headerRow As Long) As Boolean
+    Dim r As Long
+    For r = desde To desde + maxOffset
+        If DetectarHeaderEnFila(ws, r, colFecha, colDesc, colCant) Then
+            headerRow = r
+            BuscarHeaderAbajo = True
+            Exit Function
+        End If
+    Next r
+End Function
+
+' ¿La fila contiene la palabra "total"? (analizando el texto completo de la fila)
+Private Function FilaContieneTotal(ws As Worksheet, ByVal fila As Long) As Boolean
+    Dim texto As String
+    texto = TextoDeFila(ws, fila)
+    FilaContieneTotal = (InStr(texto, "total") > 0)
+End Function
+
+' ¿Fila es título de "RETIROS ELECTRÓNICOS"?
+Private Function EsTituloRetirosElectronicos(ws As Worksheet, ByVal fila As Long) As Boolean
+    Dim t As String
+    t = TextoDeFila(ws, fila)
+    EsTituloRetirosElectronicos = (InStr(t, "retiros electron") > 0 Or InStr(t, "electronic withdrawal") > 0)
+End Function
+
+' === CLASIFICACIÓN EXACTA POR BLOQUE DEPÓSITOS (con fallback si no hay "Total") ===
+Private Function EstaDentroDeBloqueDepositos(ws As Worksheet, ByVal headerRow As Long) As Boolean
+    Dim ult As Long, r As Long
+    Dim startRow As Long, endRow As Long
+    Dim tokensStart As Variant, tokensTotal As Variant, tokensSiguiente As Variant
+
+    ult = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
+
+    ' inicio de bloque de depósitos (grupos AND)
+    tokensStart = Array( _
+        Array("deposito", "adicion"), _
+        Array("deposits", "additions") _
+    )
+    ' total del bloque de depósitos (grupos AND)
+    tokensTotal = Array( _
+        Array("total", "deposito", "adicion"), _
+        Array("total", "deposits", "additions") _
+    )
+    ' comienzo de cualquier otra sección (lista OR)
+    tokensSiguiente = Split("retiros|retiro|atm|tarjeta|compras|compra|debit|electronic withdrawal|electronico|electronicos|zelle|quickpay|cargos|cargo|fees|fee|charges|charge|resumen|saldo final|totales de tarjeta|daily ending balance|deposits and additions", "|")
+
+    ' 1) Buscar el INICIO hacia arriba
+    For r = headerRow To MaxL(1, headerRow - 400) Step -1
+        If FilaContieneTokens(ws, r, tokensStart) Then
+            startRow = r
+            Exit For
+        End If
+    Next r
+    If startRow = 0 Then Exit Function   ' no hay bloque de depósitos por encima
+
+    ' 2) Buscar FIN hacia abajo: primero "Total de depósitos...", si no, la siguiente sección
+    For r = startRow + 1 To MinL(ult, startRow + 800)
+        If FilaContieneTokens(ws, r, tokensTotal) Then
+            endRow = r
+            Exit For
+        End If
+        If FilaContieneAlguno(ws, r, tokensSiguiente) Then
+            endRow = r
+            Exit For
+        End If
+    Next r
+    If endRow = 0 Then endRow = ult + 1  ' sin corte explícito: el bloque llega al final
+
+    ' 3) ¿el header está dentro del bloque?
+    EstaDentroDeBloqueDepositos = (headerRow > startRow And headerRow < endRow)
+End Function
+
+' ¿Fila contiene TODOS los tokens de ALGUNO de los grupos? (OR de ANDs)
+' grupos = Array( Array("token1","token2"), Array("tokenA","tokenB","tokenC") )
+Private Function FilaContieneTokens(ws As Worksheet, ByVal fila As Long, grupos As Variant) As Boolean
+    Dim lastCol As Long, c As Long, t As String
+    Dim g As Variant, k As Variant, ok As Boolean
+    lastCol = ws.Cells(fila, ws.Columns.Count).End(xlToLeft).Column
+    If lastCol = 0 Then lastCol = 1
+
+    For c = 1 To lastCol
+        t = NormalizarTexto(ws.Cells(fila, c).Text)
+        If t <> "" Then
+            For Each g In grupos
+                ok = True
+                For Each k In g
+                    If InStr(t, CStr(k)) = 0 Then ok = False: Exit For
+                Next k
+                If ok Then FilaContieneTokens = True: Exit Function
+            Next g
+        End If
+    Next c
+End Function
+
+' ¿Fila contiene ALGUNO de los tokens dados? (usa el texto completo de la fila)
+Private Function FilaContieneAlguno(ws As Worksheet, ByVal fila As Long, tokens As Variant) As Boolean
+    Dim txt As String, k As Variant
+    txt = TextoDeFila(ws, fila)
+    If txt = "" Then Exit Function
+    For Each k In tokens
+        If InStr(txt, CStr(k)) > 0 Then
+            FilaContieneAlguno = True
+            Exit Function
+        End If
+    Next k
+End Function
+
+' Texto de la fila completo (todas las celdas concatenadas normalizadas)
+Private Function TextoDeFila(ws As Worksheet, ByVal fila As Long) As String
+    Dim lastCol As Long, c As Long, t As String, acc As String
+    lastCol = ws.Cells(fila, ws.Columns.Count).End(xlToLeft).Column
+    If lastCol = 0 Then lastCol = 1
+    For c = 1 To lastCol
+        t = NormalizarTexto(ws.Cells(fila, c).Text)
+        If Len(t) > 0 Then acc = acc & " " & t
+    Next c
+    acc = Trim$(acc)
+    Do While InStr(acc, "  ") > 0
+        acc = Replace(acc, "  ", " ")
+    Loop
+    TextoDeFila = acc
+End Function
+
+' Concatena descripción desde colDesc hasta la col anterior a colCant
+Private Function DescripcionConcatenada(ws As Worksheet, ByVal fila As Long, ByVal colDesc As Long, ByVal colCant As Long) As String
+    Dim c As Long, t As String, s As String
+    For c = colDesc To MaxL(colDesc, colCant - 1)
+        t = ws.Cells(fila, c).Text
+        t = Replace(t, vbCr, " ")
+        t = Replace(t, vbLf, " ")
+        t = Trim$(t)
+        If Len(t) > 0 Then s = s & IIf(Len(s) > 0, " ", "") & t
+    Next c
+    DescripcionConcatenada = s
+End Function
+
+' Normaliza y parsea fecha en variantes comunes
+Private Function FechaParse(ByVal s As String) As Variant
+    Dim t As String
+    t = Trim$(s)
+    If Len(t) = 0 Then FechaParse = Empty: Exit Function
+    t = Replace(t, ".", "/")
+    t = Replace(t, "-", "/")
+    On Error Resume Next
+    If IsDate(t) Then
+        FechaParse = CDate(t)
+    Else
+        FechaParse = Empty
+    End If
+    On Error GoTo 0
+End Function
+
+' Limpia importe ($, comas, espacios, paréntesis negativos) y retorna Double
+Private Function ParseImporte(ByVal s As String, ByRef msgError As String) As Variant
+    Dim t As String, negativo As Boolean
+    t = Trim$(s)
+    If Len(t) = 0 Then ParseImporte = Empty: Exit Function
+
+    t = Replace(t, " ", "")
+    t = Replace(t, "$", "")
+    t = Replace(t, ",", "")
+    t = Replace(t, Chr(160), "")
+    If InStr(t, "(") > 0 And InStr(t, ")") > 0 Then
+        negativo = True
+        t = Replace(t, "(", "")
+        t = Replace(t, ")", "")
+    End If
+
+    On Error Resume Next
+    If IsNumeric(t) Then
+        If negativo Then ParseImporte = -CDbl(t) Else ParseImporte = CDbl(t)
+    Else
+        msgError = "No numérico: [" & s & "]"
+        ParseImporte = Empty
+    End If
+    On Error GoTo 0
+End Function
+
+' Normaliza texto (minúsculas, sin tildes, sin invisibles y espacios dobles)
+Private Function NormalizarTexto(ByVal texto As String) As String
+    Dim t As String
+    t = LCase$(texto)
+    t = Replace(t, "á", "a"): t = Replace(t, "é", "e"): t = Replace(t, "í", "i")
+    t = Replace(t, "ó", "o"): t = Replace(t, "ú", "u")
+    t = Replace(t, "Á", "a"): t = Replace(t, "É", "e"): t = Replace(t, "Í", "i")
+    t = Replace(t, "Ó", "o"): t = Replace(t, "Ú", "u")
+    t = Replace(t, "ñ", "n"): t = Replace(t, "Ñ", "n")
+    t = Replace(t, Chr(160), " ")
+    t = Replace(t, vbTab, " ")
+    t = Replace(t, vbCr, " ")
+    t = Replace(t, vbLf, " ")
+    t = Trim$(t)
+    Do While InStr(t, "  ") > 0
+        t = Replace(t, "  ", " ")
+    Loop
+    NormalizarTexto = t
+End Function
+
+' Utilidades Min/Max
+Private Function MinL(ByVal a As Long, ByVal b As Long) As Long
+    If a < b Then MinL = a Else MinL = b
+End Function
+Private Function MaxL(ByVal a As Long, ByVal b As Long) As Long
+    If a > b Then MaxL = a Else MaxL = b
+End Function
+
+' =========================================================================================
+' MACRO PRINCIPAL
+' =========================================================================================
+Sub Iniciar_Compilacion_Personalizada()
+    Fase1_Mapeo_Personalizado
+End Sub
+
+
